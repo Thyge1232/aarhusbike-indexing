@@ -1,0 +1,723 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[danish]{babel}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[margin=2.1cm,headheight=14pt]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{float}
+\usepackage{listings}
+\usepackage{tcolorbox}
+\usepackage{fancyhdr}
+\usepackage[hidelinks]{hyperref}
+
+% SQL-kode
+\lstdefinestyle{sqlstyle}{
+    language=SQL,
+    frame=single,
+    basicstyle=\ttfamily\footnotesize,
+    columns=fullflexible,
+    keepspaces=true,
+    numbers=none,
+    breaklines=true,
+    showstringspaces=false,
+    tabsize=2,
+    aboveskip=6pt,
+    belowskip=6pt,
+    literate=
+      {æ}{{\ae}}1 {ø}{{\o}}1 {å}{{\aa}}1
+      {Æ}{{\AE}}1 {Ø}{{\O}}1 {Å}{{\AA}}1
+      {é}{{\'e}}1 {→}{{$\rightarrow$}}1
+      {≤}{{$\le$}}1 {≥}{{$\ge$}}1
+}
+\lstset{style=sqlstyle}
+
+% Rå EXPLAIN-uddrag
+\lstdefinestyle{explainstyle}{
+    language={},
+    frame=single,
+    basicstyle=\ttfamily\scriptsize,
+    columns=fullflexible,
+    keepspaces=true,
+    numbers=none,
+    breaklines=true,
+    showstringspaces=false,
+    aboveskip=6pt,
+    belowskip=6pt
+}
+
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\setcounter{tocdepth}{2}
+
+% Sidehoved og sidefod
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small Database Systems: Kapitel 14, Indexing (AarhusBike)}
+\fancyhead[R]{\small Fall 2026}
+\fancyfoot[C]{\small Side \thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\begin{document}
+
+% =============================================================================
+% FORSIDE & RESUMÉ
+% =============================================================================
+\begin{titlepage}
+    \centering
+    \vspace*{1.4cm}
+    {\large\scshape Aarhus Universitet: Database Systems (Fall 2026)\par}
+    \vspace{0.8cm}
+    {\LARGE\bfseries B$^+$-træ-indeksering i PostgreSQL~17:\par}
+    \vspace{0.25cm}
+    {\Large\bfseries En eksperimentel undersøgelse af kapitel~14 på AarhusBike-databasen\par}
+    \vspace{1.0cm}
+    \rule{0.75\textwidth}{0.8pt}\\[0.5cm]
+    {\large\textbf{Forfatter:} Thyge Bertelsen\par}
+    \vspace{0.15cm}
+    {\normalsize Take-Home Assignment, Emne: \textit{Indexing} (Kapitel~14)\par}
+    \vspace{0.15cm}
+    {\normalsize Afleveringsfrist: 11.\ december 2026 kl.\ 13:00 (Wiseflow)\par}
+    \vspace{0.5cm}
+    \rule{0.75\textwidth}{0.8pt}
+    \vfill
+    {\small Kode, SQL-eksperimenter og reproducerbar Docker-/PostgreSQL-opsætning findes på GitHub: \url{https://github.com/Thyge1232/aarhusbike-indexing}.\par}
+\end{titlepage}
+
+\setcounter{page}{2}
+
+\begin{tcolorbox}[colback=white,colframe=black,title=\bfseries Resumé,coltitle=black,colbacktitle=white,width=\textwidth,arc=0pt,boxrule=0.6pt]
+    \small
+Rapporten undersøger B$^+$-træ-indeksering fra kapitel 14 i \textit{Database System Concepts} i PostgreSQL 17 på en bycykeldatabase med 500.000 ture. Et B$^+$-træ gør et punktopslag ca.\ 2.900 gange hurtigere end en fuld tabelscanning. Den målte træhøjde på 3 niveauer passer samtidig med lærebogens formel. Sorteres tabellen fysisk med \texttt{CLUSTER}, rører et 1\,\%-intervalopslag ca.\ 28 gange færre blokke, mens indekser bygget efter indlæsning opnår 90,5\,\% fyldte blade mod 68,0\,\% ved løbende opdatering. Sammensatte indekser følger den leksikografiske prefix-regel, hvor et dækkende indeks med \texttt{INCLUDE} kan svare med \texttt{Index Only Scan} helt uden tabelopslag. Til gengæld tager skrivning inkl.\ \texttt{VACUUM} 3,8 gange så lang tid med 7 sekundære indekser som uden, og WAL-mængden fordobles. Den endelige opsætning med fire B$^+$-træer og \texttt{CLUSTER} besvarer fire kerneforespørgsler 2,8 gange hurtigere end en over-indekseret tabel med otte B$^+$-træer og sparer 19\,\% indeksplads. Alle målinger er kørt på et datasæt, der kan ligge i hukommelsen.
+\end{tcolorbox}
+
+{\setlength{\parskip}{2pt}\tableofcontents}
+\newpage
+
+% =============================================================================
+% 1. INDLEDNING
+% =============================================================================
+\section{Indledning og afgrænsning}
+\label{sec:intro}
+
+Indekser skærer udvalgte opslag ned fra hele tabellen til få blokke på disken, men hvert ekstra indeks bruger plads og gør skrivninger og oprydning langsommere. Opgaven tager udgangspunkt i kapitel 14, \textit{Indexing}, i \textit{Database System Concepts} (7.\ udg.)~\cite{silberschatz,slides14} og trækker desuden på bloklagring fra kapitel 13~\cite{slides13}, forespørgselsplaner fra kapitel 15--16~\cite{slides15,slides16} og logning fra kapitel 19~\cite{slides19}. Alle forsøg kører i PostgreSQL 17, hvor \texttt{EXPLAIN (ANALYZE, BUFFERS)} måler planer, svartid og berørte blokke, mens \texttt{pageinspect} og \texttt{pgstattuple} aflæser træhøjde, sidetal og fyldningsgrad.
+
+De fire eksperimenter tester B$^+$-træer på den samme datamodel: træhøjde og selektivitetsgrænser (eksperiment 1), fysisk sortering og \textit{bulk loading} (eksperiment 2), sammensatte og dækkende indekser samt join på fremmednøgle (eksperiment 3) og skriveomkostninger ved ekstra indekser (eksperiment 4). Til sidst samles resultaterne i en endelig indeksopsætning (\texttt{sql/02\_\allowbreak optimized\_\allowbreak indexes.sql}), der testes mod både en tabel med kun primærnøgle og en over-indekseret tabel på fire kerneforespørgsler.
+
+Opgaven holder sig til B$^+$-træer. Kapitlets øvrige indekstyper, dvs.\ hash-indekser, faste bitmap-indekser, skriveoptimerede strukturer som LSM-træer og rumlige indekser, er valgt fra, så de fire eksperimenter kan gå i dybden med én struktur.
+
+% =============================================================================
+% 2. TEORETISK GRUNDLAG
+% =============================================================================
+\section{Teori fra kapitel 14}
+\label{sec:teori}
+
+Silberschatz et al.~\cite[Kap.~14]{silberschatz} vurderer et indeks på fem ting: hvilke opslag det støtter, opslagstid, indsættelsestid, sletningstid og pladsforbrug.
+
+\paragraph{Ordnede indekser og B$^+$-træer.}
+Et ordnet indeks gemmer søgenøglerne sorteret. Ligger tabellens rækker fysisk i samme rækkefølge som nøglen, er indekset et \textit{clustering-indeks} eller primært indeks. Alle andre ordnede indekser er sekundære indekser. De skal være tætte og kan ved et intervalopslag koste op til én tilfældig disklæsning pr.\ hentet række.
+
+Et B$^+$-træ er et balanceret søgetræ, hvor hver node er dimensioneret til at passe i én diskblok og højst kan have $n$ grene videre ned i træet (høj \textit{fanout}). Alle bladnoder ligger i samme dybde, og de interne noder har mellem $\lceil n/2 \rceil$ og $n$ børn, så træet altid holdes fladt og tæt. Med $K$ søgenøgler er træets højde $h$ højst:
+\begin{equation}
+    h \le \left\lceil \log_{\lceil n/2 \rceil}(K) \right\rceil
+    \label{eq:btree_height}
+\end{equation}
+Med $n = 100$ og $K = 1.000.000$ læser et opslag højst $\lceil \log_{50}(10^6) \rceil = 4$ blokke i træet, mod ca.\ $20$ i et binært søgetræ. Indsættelser og sletninger koster $O(\log_{\lceil n/2 \rceil}(K))$ I/O, fordi noder deles eller samles, når træet holdes balanceret. Når tilfældige rækker indsættes én ad gangen, ender bladnoderne typisk omkring $2/3$ fyldte, mens sorteret \textit{bulk loading} nedefra (\textit{bottom-up}) pakker siderne tæt uden fragmentering.
+
+\paragraph{Indekser på flere kolonner.}
+En forespørgsel med flere filtre (\texttt{WHERE a1 = v1 AND a2 = v2}) kan klares ved at krydse pointer-lister fra ét indeks pr.\ kolonne eller bruge ét sammensat indeks på $(a_1, a_2)$. Et sammensat B$^+$-træ er sorteret leksikografisk, så $(a_1, a_2) < (b_1, b_2)$ gælder, hvis $a_1 < b_1$, eller hvis $a_1 = b_1 \land a_2 < b_2$. Fordi nøglerne er sorteret på den måde, kan indekset på $(a_1, a_2)$ afgrænse søgningen ved $a_1 = v_1 \land a_2 < v_2$, men ikke ved $a_1 < v_1 \land a_2 = v_2$, hvor nøgler med $a_2 = v_2$ ligger spredt under hver værdi af $a_1$. Anden kolonne hjælper kun, når der filtreres med lighed (\texttt{=}) på første kolonne (\textit{prefix-reglen}). Et dækkende indeks (\textit{covering index}) gemmer desuden ekstra kolonner i bladnoderne med \texttt{INCLUDE}, så databasen kan svare uden at læse tabellen.
+
+\paragraph{Skriveomkostninger ved sekundære indekser.}
+Hvert sekundært indeks skal opdateres, når en række indsættes eller slettes, og når en opdatering flytter en række eller ændrer en indekseret nøgle. Flere indekser giver derfor både større diskforbrug og mere skrivearbejde pr.\ ændring.
+
+% =============================================================================
+% 2B. POSTGRESQL I FORHOLD TIL LÆREBOGEN
+% =============================================================================
+\section{PostgreSQL i forhold til lærebogen}
+\label{sec:postgres}
+
+Forsøgene kører i PostgreSQL 17~\cite{pgdocs}, hvor især bitmap-scanninger, MVCC-opdateringer og WAL påvirker, hvordan lærebogens teori opfører sig i praksis. Når et indeksopslag rammer mange rækker, vælger PostgreSQL ofte \texttt{Bitmap Heap Scan} frem for direkte tabelopslag. Indekset samler først rækkernes adresser i en bitmap i hukommelsen, hvorefter tabellens sider læses i fysisk rækkefølge højst én gang pr.\ side. Ved flere filtre kombineres bitmaps fra flere indekser med bitvis AND. Det svarer til lærebogens \textit{bitmap index scan}, hvor bitmappen bygges midlertidigt under selve forespørgslen.
+
+På skrivesiden fjerner opdateringer og sletninger ikke den gamle række med det samme, men markerer den som død under PostgreSQLs MVCC-model. Hver opdatering skriver i stedet en ny rækkeversion. Den nye version skal normalt have en post i hvert indeks på tabellen. Først når \texttt{VACUUM} kører, fjernes de døde rækker og deres poster i indekserne. Alle ændringer i tabeller og indekser skrives først i databasens \textit{write-ahead log} (WAL), så mængden af WAL viser indeksernes ekstra skrivearbejde direkte.
+
+% =============================================================================
+% 3. DATAMODEL OG FORSØGSMETODE
+% =============================================================================
+\section{Datamodel og målemetode}
+\label{sec:metode}
+
+Databasen \texttt{AarhusBike} (\texttt{sql/01\_schema.sql}) modellerer en bycykeltjeneste i Aarhus med 500 stationer fordelt på 8 bydele, 50.000 brugere og hovedtabellen \texttt{trips} med 500.000 cykelture.
+
+\begin{lstlisting}[caption={Skema for hovedtabellen \texttt{trips} og anvendte udvidelser (\texttt{sql/01\_schema.sql}).}]
+CREATE EXTENSION IF NOT EXISTS pageinspect;
+CREATE EXTENSION IF NOT EXISTS pgstattuple;
+
+CREATE TABLE trips (
+    trip_id        BIGSERIAL PRIMARY KEY,
+    user_id        INT NOT NULL REFERENCES users(user_id),
+    station_id     INT NOT NULL REFERENCES stations(station_id),
+    status         VARCHAR(16) NOT NULL,   -- 4 værdier (completed, cancelled, disputed, active)
+    bike_type      VARCHAR(16) NOT NULL,   -- 3 typer (classic, ebike, cargo)
+    tracking_code  TEXT NOT NULL,          -- unik 40-tegns kode
+    started_at     TIMESTAMP NOT NULL,     -- 2024-2026 i tilfældig orden
+    duration_min   INT NOT NULL,
+    price_dkk      NUMERIC(8,2) NOT NULL,
+    route_summary  TEXT NOT NULL           -- ~90-byte tekst (~106 MB i alt)
+);
+\end{lstlisting}
+
+\paragraph{Data.}
+De 500.000 ture genereres deterministisk (\texttt{seed = 42}) i tilfældig tidsrækkefølge og indlæses med \texttt{COPY}. Testbrugeren i eksperiment 3 (\texttt{user\_id = 12345}) har fået tabellens 15 første ture oven i sine tilfældige, i alt 25. De 15 ligger på samme side, så længe tabellen ikke er sorteret om, og derfor rører brugerens opslag færre blokke end rækker. Tabellen fylder 105,6~MB (13.514 blokke à 8~KB), og primærnøgleindekset fylder 10,7~MB.
+
+\paragraph{Målemetode.}
+Hver læseforespørgsel køres én gang til opvarmning og fem gange med \texttt{EXPLAIN (ANALYZE, BUFFERS)}. Tabellerne angiver medianen af eksekveringstid og antal berørte 8~KB-blokke. Mellem eksperimenterne fjernes alle sekundære indekser. Serverindstillinger, hardware og skrivemålinger er beskrevet i bilag~\ref{app:metode} og~\ref{app:hardware}.
+
+% =============================================================================
+% 4. EKSPERIMENT 1
+% =============================================================================
+\section{Eksperiment 1: B\texorpdfstring{$^+$}{+}-træer og selektivitet}
+\label{sec:exp1}
+
+Første eksperiment måler, hvor meget hurtigere et opslag bliver med et B$^+$-træ, og hvor grænsen går, før PostgreSQL fravælger indekset og scanner hele tabellen i stedet. Der oprettes to B$^+$-træer på den usorterede tabel: ét på den 40 tegn lange tekstnøgle \texttt{tracking\_code} og ét på starttidspunktet \texttt{started\_at}.
+
+\begin{lstlisting}[caption={SQL-uddrag fra Eksperiment~1: punkt-/intervalopslag og aflæsning af træets højde og fyldningsgrad.}]
+CREATE INDEX idx_trips_tracking_btree ON trips USING btree (tracking_code);
+CREATE INDEX idx_trips_started_at     ON trips USING btree (started_at);
+VACUUM ANALYZE trips;
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT trip_id, user_id, price_dkk FROM trips WHERE tracking_code = 'ABK-...';
+
+SELECT level, level + 1 AS tree_height_levels, root, allequalimage
+FROM bt_metap('idx_trips_started_at');
+
+SELECT internal_pages, leaf_pages, round(avg_leaf_density::numeric, 2) AS density_pct,
+       pg_size_pretty(index_size) AS index_size
+FROM pgstatindex('idx_trips_started_at');
+\end{lstlisting}
+
+\begin{table}[H]
+    \centering
+    \small
+    \caption{Eksperiment 1: Fuld tabelscanning mod B$^+$-træ (fulde måletal i tabel~\ref{tab:exp1-full}).}
+    \label{tab:exp1}
+    \begin{tabular}{@{}lrrr@{}}
+        \toprule
+        \textbf{Forespørgsel} & \textbf{Uden indeks} & \textbf{Med B$^+$-træ} & \textbf{Berørte blokke} \\
+        \midrule
+        Punktopslag på \texttt{tracking\_code} (1 række) & 43,4~ms & 0,015~ms & 13.514 $\rightarrow$ 4 \\
+        Én dags ture på \texttt{started\_at} (484 rækker) & 39,6~ms & 0,335~ms & 13.514 $\rightarrow$ 483 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+Med B$^+$-træet rører punktopslaget kun 4 blokke i stedet for tabellens 13.514 (tabel~\ref{tab:exp1}): tre niveauer i træet og én blok i tabellen. Opslaget går derfor fra 43,4~ms til 0,015~ms, dvs.\ ca.\ 2.900 gange hurtigere. Træets højde følger ligning~\eqref{eq:btree_height}. Med en fanout på højst ca.\ 406 på \texttt{started\_at}, anslået som poster pr.\ bladside divideret med fyldningsgraden, giver formlen $\lceil \log_{203}(500.000) \rceil = 3$ niveauer, samme højde som \texttt{bt\_metap} aflæser.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.98\textwidth]{figures/fig1_selectivity_sweep.pdf}
+    \caption{Eksperiment 1: Eksekveringstid (log-skala) og antal berørte $8$~KB-blokke for \texttt{idx\_trips\_started\_at} som funktion af, hvor stor en andel af rækkerne opslaget rammer ($0{,}003\,\%$ til $64{,}7\,\%$), på den usorterede \texttt{trips}-tabel.}
+    \label{fig:exp1_sweep}
+\end{figure}
+
+Figur~\ref{fig:exp1_sweep} viser planvalget for ni intervaller, der rammer en stigende andel af rækkerne. Op til ca.\ 40\,\% bruger PostgreSQL bitmap-scanning (afsnit~\ref{sec:postgres}), men allerede ved ca.\ 15\,\% røres der flere blokke i alt, tabel og indeks lagt sammen, end ved en fuld scanning (13.693 mod 13.514), fordi rækkerne ligger spredt i tabellen. Ved 64,7\,\% har planlæggeren skiftet til \texttt{Seq Scan}, fordi den vurderer en fortløbende gennemlæsning som billigere. Hvor skiftet præcist sker mellem 40 og 64,7\,\%, er ikke målt, og de to planer er ikke kørt mod hinanden ved samme selektivitet. Den stiplede linje i venstre graf er den fulde scanning for 1-dags opslaget (484 rækker) og er kun med som pejlemærke.
+
+% =============================================================================
+% 5. EKSPERIMENT 2
+% =============================================================================
+\section{Eksperiment 2: Fysisk rækkefølge og indlæsning}
+\label{sec:exp2}
+
+I eksperiment 1 lå rækkerne i tilfældig rækkefølge på disken. Det giver spredte sideopslag ved intervalforespørgsler, og her testes det, hvad fysisk sortering og indlæsningsrækkefølge ændrer.
+
+\subsection{2A: Tabellen sorteret efter starttid}
+
+En tabel kan kun ligge fysisk sorteret efter én kolonne ad gangen. Med B$^+$-træer på \texttt{started\_at} og \texttt{price\_dkk} måles to intervalopslag på hver ca.\ 1\,\% af rækkerne før og efter \texttt{CLUSTER trips USING idx\_\allowbreak trips\_\allowbreak started\_\allowbreak at} (6,9 sekunder).
+
+\begin{table}[H]
+    \centering
+    \small
+    \caption{Eksperiment 2A: Intervalopslag på ca.\ 1\,\% af rækkerne før og efter \texttt{CLUSTER} efter starttid (fulde måletal i tabel~\ref{tab:exp2a-full}).}
+    \label{tab:exp2a}
+    \begin{tabular}{@{}lrrr@{}}
+        \toprule
+        \textbf{Indeks} & \textbf{Blokke før} & \textbf{Blokke efter} & \textbf{Tid før $\rightarrow$ efter} \\
+        \midrule
+        \texttt{started\_at} (4.762 rækker) & 4.018 & 145 & 3,80 $\rightarrow$ 0,80~ms \\
+        \texttt{price\_dkk} (5.326 rækker) & 4.459 & 4.438 & 4,20 $\rightarrow$ 4,03~ms \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+Efter \texttt{CLUSTER} stiger korrelationen for starttid fra nær 0 til 1, så starttidsindekset bliver et clustering-indeks. Intervalopslaget rører nu kun 145 blokke mod 4.018 før, ca.\ 28 gange færre (tabel~\ref{tab:exp2a} og figur~\ref{fig:exp2}), og planlæggeren bruger et direkte \texttt{Index Scan} uden bitmap (bilag~\ref{app:planer}). Prisindekset er stadig et sekundært indeks uden sammenhæng med den fysiske rækkefølge og rører stadig omkring 4.440 blokke.
+
+\subsection{2B: Indeks bygget før eller efter indlæsning}
+
+Tre måder at indlæse og indeksere data på testes på en separat tabel med 100.000 rækker, primærnøgle og to sekundære B$^+$-træer (tabel~\ref{tab:exp2b}). Metode 1 og 2 giver identiske træer, fordi begge opdaterer indekserne én nøgle ad gangen. Tekstnøgleindekset ender 68,0\,\% fyldt. Det passer med lærebogens ca.\ $2/3$ for tilfældige indsættelser, fordi sporingskoden er tilfældig, så nye nøgler lander overalt i træet og deler fulde blade i to halve.
+
+Metode 3 indlæser rækkerne med \texttt{COPY} først og bygger derefter indekserne nedefra. Så bliver indlæsningen 2,2 gange hurtigere end rækkevis \texttt{INSERT} (0,665 mod 1,466~s), indekset fylder 25\,\% mindre, og bladene når 90,5\,\% fyldning. De sidste knap 10\,\% står tomme som plads til senere indsættelser. Tiderne er målt én gang pr.\ metode og skal læses som størrelsesordener, mens fyldning og størrelse er aflæst direkte med \texttt{pgstatindex}.
+
+\begin{table}[H]
+    \centering
+    \small
+    \caption{Eksperiment 2B: Indlæsning af 100.000 rækker med to sekundære B$^+$-træer og primærnøglen (fulde måletal i tabel~\ref{tab:exp2b-full}).}
+    \label{tab:exp2b}
+    \begin{tabular}{@{}lrrr@{}}
+        \toprule
+        \textbf{Metode} & \textbf{Tid} & \textbf{Bladfyldning (tekstnøgle)} & \textbf{Indeksstørrelse} \\
+        \midrule
+        1: Rækkevis \texttt{INSERT}, indekser findes & 1,47~s & 68,0\,\% & 8,7~MB \\
+        2: \texttt{COPY}, indekser findes & 1,06~s & 68,0\,\% & 8,7~MB \\
+        3: \texttt{COPY}, derefter \texttt{CREATE INDEX} & 0,67~s & 90,5\,\% & 6,5~MB \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.98\textwidth]{figures/fig2_clustering_bulk.pdf}
+    \caption{Eksperiment 2: Berørte blokke før og efter \texttt{CLUSTER} (venstre) samt indlæsningstid og bladfyldning for $100.000$ rækker (højre).}
+    \label{fig:exp2}
+\end{figure}
+
+% =============================================================================
+% 6. EKSPERIMENT 3
+% =============================================================================
+\section{Eksperiment 3: Indekser på flere kolonner}
+\label{sec:exp3}
+
+Når en forespørgsel filtrerer på flere kolonner, kan databasen kombinere enkeltindekser eller bruge ét sammensat indeks. Deltest 3A--3D afprøver den afvejning sammen med kolonnerækkefølge, \texttt{INCLUDE}-kolonner og joins på fremmednøgler (tabel~\ref{tab:exp3} og figur~\ref{fig:exp3}).
+
+\begin{lstlisting}[caption={SQL-uddrag fra Eksperiment~3: \texttt{BitmapAnd}, leksikografisk prefix-regel og \texttt{INCLUDE}.}]
+-- 3A: To enkeltindekser (BitmapAnd) mod sammensat indeks (status, bike_type)
+SELECT trip_id, user_id, price_dkk FROM trips WHERE status = 'disputed' AND bike_type = 'cargo';
+
+-- 3B: Sammensat indeks (user_id, started_at), opslag der passer / ikke passer til kolonnerækkefølgen
+SELECT trip_id, started_at, price_dkk FROM trips WHERE user_id = 12345 AND started_at >= '2025-06-01';
+SELECT trip_id, user_id, started_at FROM trips
+WHERE user_id < 25000 AND started_at >= '2026-06-01' AND started_at < '2026-06-02';
+
+-- 3C: Dækkende indeks (ekstra kolonne i bladene -> Index Only Scan)
+CREATE INDEX idx_trips_user_started_cov
+    ON trips (user_id, started_at) INCLUDE (price_dkk);
+VACUUM ANALYZE trips;
+
+SELECT user_id, started_at, price_dkk FROM trips WHERE user_id = 12345 AND started_at >= '2025-01-01';
+SELECT SUM(price_dkk), COUNT(*) FROM trips WHERE user_id = 12345 AND started_at >= '2024-01-01';
+\end{lstlisting}
+
+\begin{table}[H]
+    \centering
+    \small
+    \caption{Eksperiment 3: Oversigt over de fire deltests (fulde måletal, bloktal og planer i tabel~\ref{tab:exp3-full}).}
+    \label{tab:exp3}
+    \begin{tabular}{@{}llr@{}}
+        \toprule
+        \textbf{Deltest} & \textbf{Sammenligning} & \textbf{Tid (ms)} \\
+        \midrule
+        3A: To filtre & To enkeltindekser / ét sammensat indeks & 4,52 / 1,09 \\
+        3B: Kolonnerækkefølge & Forespørgslen passer / passer ikke til indekset & 0,022 / 5,08 \\
+        3C: Dækkende indeks & Almindeligt indeks / med \texttt{INCLUDE} & 0,023 / 0,014 \\
+        3D: Join på fremmednøgle & Uden / med indeks på \texttt{user\_id} & 60,4 / 0,035 \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.98\textwidth]{figures/fig3_composite_covering.pdf}
+    \caption{Eksperiment 3: \texttt{BitmapAnd} over for sammensat indeks og prefix-reglen (venstre) samt dækkende indeks, der svarer uden at læse tabellen (højre). I venstre graf er de grønne søjler opslag, hvor det sammensatte indeks passer til forespørgslen, og den orange opslaget, hvor det ikke gør. Den sidste søjle er samme opslag med et enkelt indeks på \texttt{started\_at}.}
+    \label{fig:exp3}
+\end{figure}
+
+Med hvert sit B$^+$-træ på \texttt{status} og \texttt{bike\_type} slår PostgreSQL i 3A deres bitmaps sammen med \texttt{BitmapAnd} (afsnit~\ref{sec:postgres}), så svartiden falder fra 44,4 til 4,52~ms. Ét sammensat indeks på \texttt{(status, bike\_type)} halverer pladsen fra 6,71 til 3,40~MB og skærer tiden ned til 1,09~ms, men det virker kun, så længe \texttt{status} er med i filteret. De to planer rører næsten lige mange blokke (2.242 mod 2.174), fordi de 2.381 rækker ligger spredt over næsten lige så mange tabelsider. Forskellen i tid ligger i indekset. \texttt{BitmapAnd} skal først læse alle poster for \texttt{disputed} og alle for \texttt{cargo} og finde fællesmængden, mens det sammensatte indeks går direkte til de poster, der opfylder begge filtre.
+
+I 3B ligger indekset på \texttt{(user\_id,\allowbreak\ started\_at)}, og her slår kolonnerækkefølgen direkte igennem. Ved \texttt{user\_id = 12345} og \texttt{started\_\allowbreak at >= '2025-06-01'} hopper indekset direkte til brugeren og læser datoerne i rækkefølge på 0,022~ms. Ligger intervallet derimod på den første kolonne (\texttt{user\_id < 25000} på én dag), skal indekset gennemløbe halvdelen af alle brugere på 5,08~ms. Her klarer et enkelt indeks på starttid opslaget på 0,241~ms, ca.\ 21 gange hurtigere. Uden lighed på første kolonne ligger de søgte datoer spredt under hver bruger, som prefix-reglen i afsnit~\ref{sec:teori} beskriver.
+
+Tilføjer man \texttt{price\_dkk} i bladsiderne med \texttt{INCLUDE} i 3C, vokser indekset fra 15,06 til 19,36~MB. Til gengæld besvares både rækkeudtræk og \texttt{SUM}/\texttt{COUNT} med \texttt{Index Only Scan} helt uden tabelopslag (bilag~\ref{app:planer}), hvis tabellen er vedligeholdt med \texttt{VACUUM}. Ellers må PostgreSQL slå op i tabellen for at se, om rækken er synlig for forespørgslen. Blokforbruget falder fra 12--14 til 4 blokke. Svartiden falder også, fra 0,023 til 0,014~ms og fra 0,035 til 0,021~ms, men forskelle på omkring 0,01~ms ligger tæt på måleusikkerheden, så det er bloktallet, der viser gevinsten.
+
+PostgreSQL opretter automatisk indekser på primærnøgler og \texttt{UNIQUE}-kolonner, men ikke på fremmednøgler. Uden et indeks med \texttt{user\_id} forrest må joinet fra en brugers e-mail til brugerens ture i 3D scanne hele tabellen på 60,4~ms. Med det sammensatte indeks fra 3C skifter planlæggeren til \texttt{Nested Loop} og svarer på 0,035~ms, fordi den nu kan slå den ene brugers ture direkte op i stedet for at læse alle 500.000.
+
+% =============================================================================
+% 7. EKSPERIMENT 4
+% =============================================================================
+\section{Eksperiment 4: Prisen for ekstra indekser ved skrivning}
+\label{sec:exp4}
+
+Hvert sekundært indeks koster tid ved skrivning og oprydning. På en separat kopi med 200.000 rækker, som er lille nok til at ligge i databasens hukommelse, måles 0, 2 og 7 sekundære B$^+$-træ-indekser over 20.000 \texttt{INSERT}, 10.000 \texttt{UPDATE} og 10.000 \texttt{DELETE} efterfulgt af \texttt{VACUUM} (median af tre kørsler). De 2 indekser ligger på \texttt{tracking\_code} og \texttt{(user\_id, started\_at)}. De 7 tilføjer enkeltindekser på starttid, pris, status, cykeltype og station.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.98\textwidth]{figures/fig4_write_overhead.pdf}
+    \caption{Eksperiment 4: Skrivetid opdelt på \texttt{INSERT}, \texttt{UPDATE}, \texttt{DELETE} og \texttt{VACUUM} (venstre) samt diskforbrug og mængden af WAL (højre).}
+    \label{fig:exp4}
+\end{figure}
+
+Fra 0 til 7 sekundære indekser vokser indekspladsen ca.\ 8,4 gange (fra 4,30 til 36,01~MB). Den samlede skrivetid inkl.\ \texttt{VACUUM} stiger 3,8 gange (0,341 mod 1,299~s), og WAL-mængden mere end fordobles fra 50,4 til 103,4~MB (tabel~\ref{tab:exp4} og figur~\ref{fig:exp4}).
+
+\texttt{INSERT} vokser mest og tager knap 18 gange så lang tid (0,031 mod 0,548~s), fordi hver ny række skal have én post i hvert indeks, og hver post koster en søgning ned gennem træet. Primærnøglen vokser kun i træets højre kant, fordi \texttt{trip\_id} er stigende, mens de tilfældige sporingskoder rammer blade over hele træet. WAL-mængden vokser langsommere end indekspladsen, fordi halvdelen af loggen allerede skrives uden sekundære indekser. En stor del af mængden er desuden hele sidebilleder, som PostgreSQL skriver, første gang en side ændres efter et kontrolpunkt, så tallet viser også, hvor mange forskellige sider skrivningerne rammer.
+
+\texttt{UPDATE} tager godt dobbelt så lang tid med to sekundære indekser som uden (0,380 mod 0,185~s) og 3,3 gange så lang tid med syv indekser (0,607~s). Når en indekseret kolonne ændres, skriver opdateringen en ny rækkeversion, som skal have en post i hvert indeks. Fordi \texttt{DELETE} kun markerer rækker som døde (afsnit~\ref{sec:postgres}), ligger selve indeksoprydningen i \texttt{VACUUM}, hvor tiden stiger fra 0,057 til 0,083~s med syv sekundære indekser. \texttt{DELETE}-tiden selv følger derfor ikke antallet af indekser (0,047--0,068~s i de tre opsætninger).
+
+\begin{table}[H]
+    \centering
+    \small
+    \caption{Eksperiment 4: Skriveomkostning på 200.000 rækker, median af tre kørsler (enkelttider i tabel~\ref{tab:exp4-full}).}
+    \label{tab:exp4}
+    \begin{tabular}{@{}lrrr@{}}
+        \toprule
+        \textbf{Sekundære indekser} & \textbf{Indeksplads} & \textbf{Skrivetid inkl.\ \texttt{VACUUM}} & \textbf{WAL inkl.\ \texttt{VACUUM}} \\
+        \midrule
+        0 & 4,30~MB & 0,341~s & 50,4~MB \\
+        2 & 23,31~MB & 0,818~s & 80,1~MB \\
+        7 & 36,01~MB & 1,299~s & 103,4~MB \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+% =============================================================================
+% 8. ENDELIG OPTIMERET DATABASE OG SAMLET EVALUERING
+% =============================================================================
+\section{Den endelige database}
+\label{sec:optimeret}
+
+Ud fra de fire eksperimenter samler \texttt{sql/02\_\allowbreak optimized\_\allowbreak indexes.sql} primærnøglen, tre sekundære B$^+$-træer (tabel~\ref{tab:design_rationale}) og en fysisk \texttt{CLUSTER} efter starttid:
+
+\begin{lstlisting}[caption={Endelig indeksopsætning og fysisk sortering af \texttt{trips}.}]
+CREATE INDEX IF NOT EXISTS idx_trips_tracking_btree
+    ON trips USING btree (tracking_code);
+CREATE INDEX IF NOT EXISTS idx_trips_user_started_cov
+    ON trips USING btree (user_id, started_at) INCLUDE (price_dkk);
+CREATE INDEX IF NOT EXISTS idx_trips_started_at
+    ON trips USING btree (started_at);
+
+CLUSTER trips USING idx_trips_started_at;
+VACUUM ANALYZE;
+\end{lstlisting}
+
+\begin{table}[H]
+    \centering
+    \footnotesize
+    \setlength{\tabcolsep}{4pt}
+    \caption{Valgte og fravalgte indekser i den endelige \texttt{AarhusBike}-database.}
+    \label{tab:design_rationale}
+    \begin{tabular}{@{}p{4.6cm}lp{8.8cm}@{}}
+        \toprule
+        \textbf{Indeks / Beslutning} & \textbf{Størrelse} & \textbf{Begrundelse ud fra Eksperiment 1 til 4} \\
+        \midrule
+        \texttt{trips\_pkey} (\texttt{trip\_id}) & $11$~MB & Oprettes automatisk for primærnøglen til entydige opslag og joins. \\
+        \texttt{idx\_trips\_tracking\_btree} & $32$~MB & Punktopslag på den 40 tegn lange sporingskode i 4 blokke på 0,015~ms (eksp.~1). \\
+        \texttt{idx\_trips\_user\_started\_cov} & $19$~MB & Dækker joins på fremmednøglen \texttt{user\_id}, datoopslag pr.\ bruger og svar på \texttt{price\_dkk} uden tabelopslag (eksp.~3B til~3D). \\
+        \texttt{idx\_trips\_started\_at} & $11$~MB & Bruges til datointervaller og som nøgle for \texttt{CLUSTER}, som skar bloktallet ca.\ $28\times$ ned ved et $1\,\%$-interval (eksp.~1 og~2A). \\
+        \midrule
+        \textit{Fravalgt:} B$^+$-træ på \texttt{user\_id}, \texttt{price\_dkk}, \texttt{status}, \texttt{bike\_type} & Sparet $\approx 18$~MB & \texttt{user\_id} er dækket forrest i det sammensatte indeks. Kolonner med få værdier (\texttt{status}, \texttt{bike\_type}) samt \texttt{price\_dkk} koster ekstra skrivetid og WAL uden tilsvarende læsegevinst i normal drift (eksp.~2A, 3B og~4). \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\paragraph{Samlet evaluering.}
+Opsætningen måles mod en tabel med kun primærnøglen (1 indeks) og en over-indekseret tabel (8 B$^+$-træer). Den over-indekserede tabel har enkelte indekser på \texttt{tracking\_\allowbreak code}, bruger, starttid, pris, status og cykeltype samt et almindeligt sammensat indeks på \texttt{(user\_id, started\_at)}, men hverken \texttt{INCLUDE} eller \texttt{CLUSTER}. Testen kører fire kerneforespørgsler ti gange hver (40 læsninger i alt): punktopslag på sporingskode (Q1), en brugers ture med pris (Q2), join fra e-mail til ture (Q3) og et 10-dages interval på starttid (Q4).
+
+\begin{table}[H]
+    \centering
+    \small
+    \caption{Samlet evaluering på 500.000 ture, median af ti kørsler pr.\ forespørgsel (bloktal og planer i tabel~\ref{tab:final_workload-full}).}
+    \label{tab:final_workload}
+    \begin{tabular}{@{}lrrr@{}}
+        \toprule
+        \textbf{Måling} & \textbf{Kun primærnøgle} & \textbf{Over-indekseret} & \textbf{Endelig} \\
+        \midrule
+        Antal indekser & 1 & 8 & 4 \\
+        Indeksplads & 10,7~MB & 90,8~MB & 73,2~MB \\
+        \midrule
+        Q1: Punktopslag & 42,6~ms & 0,014~ms & 0,020~ms \\
+        Q2: Brugerhistorik & 42,7~ms & 0,022~ms & 0,016~ms \\
+        Q3: Join via e-mail & 68,1~ms & 0,034~ms & 0,046~ms \\
+        Q4: 10-dages interval & 45,4~ms & 2,96~ms & 0,99~ms \\
+        \midrule
+        40 læsninger i alt & 2.048,9~ms & 29,2~ms & 10,4~ms \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+Mod tabellen med kun primærnøgle bliver de 40 læsninger ca.\ 197 gange hurtigere (tabel~\ref{tab:final_workload}). Sammenlignet med den over-indekserede tabel sparer den endelige opsætning 17,6~MB indeksplads (19,4\,\%) og kører læsningerne 2,8 gange hurtigere.
+
+Forskellen ligger i Q4, hvor \texttt{CLUSTER} skærer antallet af berørte blokke ned fra 4.018 til 145 (0,99 mod 2,96~ms). I Q2 svarer det dækkende indeks med \texttt{Index Only Scan} i 4 blokke mod 12. Punktopslaget i Q1 er lige hurtigt i de to opsætninger, og i Q3 rører den endelige opsætning flere blokke (32 mod 18), fordi sorteringen efter starttid spreder den enkelte brugers ture over flere sider. Forskelle på omkring 0,01~ms ligger tæt på måleusikkerheden.
+
+Eksperiment 4 viser tilsvarende, hvad de ekstra indekser koster ved skrivning. Fra 2 til 7 sekundære indekser stiger skrivetiden inkl.\ \texttt{VACUUM} fra 0,818 til 1,299~s og WAL-mængden fra 80,1 til 103,4~MB. De fire fravalgte indekser bruges ikke af nogen af de fire forespørgsler, så her ville de kun koste plads og skrivetid.
+
+Sammenligningen har sine forbehold. De fire forespørgsler er valgt som eksempel på tjenestens opslag, og de endelige indekser er bygget til netop dem. Filtrerede man ofte på status eller pris, kunne et af de fravalgte indekser betale sig. Hele datasættet kan desuden ligge i RAM, og PostgreSQL vedligeholder ikke sorteringen fra \texttt{CLUSTER} ved nye indsættelser, så kommandoen skal gentages indimellem, hvis intervalopslagene skal beholde samme lave bloktal.
+
+% =============================================================================
+% 9. KONKLUSION & REPRODUCERBARHED
+% =============================================================================
+\section{Konklusion}
+\label{sec:konklusion}
+
+Resultaterne fra de fire eksperimenter viser, at indeksvalg styres af en afvejning mellem kapitel 14's fem kriterier: opslagstyper, opslagstid, indsættelsestid, sletningstid og pladsforbrug. B$^+$-træer gør selektive punkt- og intervalopslag mange gange hurtigere, men falder tilbage ved lav selektivitet på en usorteret tabel. Fysisk sortering med \texttt{CLUSTER}, opbygning efter indlæsning, rigtig kolonnerækkefølge og \texttt{INCLUDE}-kolonner holder blokarbejdet nede, mens overflødige indekser koster både plads, WAL og skrivetid.
+
+Den endelige database med fire B$^+$-træer besvarer de fire kerneforespørgsler ca.\ 197 gange hurtigere end tabellen med kun primærnøglen og 2,8 gange hurtigere end den over-indekserede tabel med otte indekser, med 19\,\% mindre indeksplads. Gevinsten kommer fra færre blokke ved læsning (\texttt{INCLUDE} og \texttt{CLUSTER}), og eksperiment 4 viser, at de fravalgte indekser ville koste skrivetid og WAL. Resultaterne gælder for et datasæt, der kan ligge i RAM.
+
+\paragraph{Kode og opsætning.}
+Kode, SQL-scripts og dataopsætning ligger på GitHub: \url{https://github.com/Thyge1232/aarhusbike-indexing}. Repoet indeholder \texttt{docker-compose.yml} og vejledning i \texttt{README.md}:
+\begin{lstlisting}[language=bash,caption={Kommandoer til at hente projektet, starte databasen og køre eksperimenterne.}]
+# 1. Hent repo og start database
+git clone https://github.com/Thyge1232/aarhusbike-indexing.git
+cd aarhusbike-indexing
+docker compose up -d
+pip install -r requirements.txt
+
+# 2. Opret skema og indlæs data
+export PGPASSWORD=aarhusbike_dev    # PowerShell: $env:PGPASSWORD="aarhusbike_dev"
+python scripts/setup_db.py
+
+# 3. Kør benchmark og byg grafer
+python scripts/run_experiments.py
+python scripts/generate_charts.py
+psql -h 127.0.0.1 -p 5433 -U postgres -d aarhusbike -f sql/02_optimized_indexes.sql
+\end{lstlisting}
+
+\begin{thebibliography}{9}
+\bibitem{silberschatz}
+A.\ Silberschatz, H.\ F.\ Korth og S.\ Sudarshan,
+\textit{Database System Concepts}, 7th Edition, Chapter~14: Indexing, McGraw-Hill, 2019.
+
+\bibitem{pgdocs}
+The PostgreSQL Global Development Group,
+\textit{PostgreSQL 17 Documentation}: Indexes (B-Tree, Multicolumn, Covering), \texttt{EXPLAIN}, \texttt{CLUSTER}, \texttt{pageinspect} og \texttt{pgstattuple}, \url{https://www.postgresql.org/docs/17/}.
+
+\bibitem{slides13}
+A.\ Silberschatz, H.\ F.\ Korth og S.\ Sudarshan,
+forelæsningsslides til \textit{Database System Concepts}, 7th Edition, Chapter~13: Data Storage Structures, \url{https://www.db-book.com}.
+
+\bibitem{slides14}
+A.\ Silberschatz, H.\ F.\ Korth og S.\ Sudarshan,
+forelæsningsslides til \textit{Database System Concepts}, 7th Edition, Chapter~14: Indexing, \url{https://www.db-book.com}.
+
+\bibitem{slides15}
+A.\ Silberschatz, H.\ F.\ Korth og S.\ Sudarshan,
+forelæsningsslides til \textit{Database System Concepts}, 7th Edition, Chapter~15: Query Processing, \url{https://www.db-book.com}.
+
+\bibitem{slides16}
+A.\ Silberschatz, H.\ F.\ Korth og S.\ Sudarshan,
+forelæsningsslides til \textit{Database System Concepts}, 7th Edition, Chapter~16: Query Optimization, \url{https://www.db-book.com}.
+
+\bibitem{slides19}
+A.\ Silberschatz, H.\ F.\ Korth og S.\ Sudarshan,
+forelæsningsslides til \textit{Database System Concepts}, 7th Edition, Chapter~19: Recovery System, \url{https://www.db-book.com}.
+\end{thebibliography}
+
+\clearpage
+\appendix
+\fancyhead[L]{\small Bilag: Kapitel 14, Indexing (AarhusBike)}
+\phantomsection
+\addtocontents{toc}{\protect\vspace{6pt}}
+\addcontentsline{toc}{section}{Bilag}
+{\LARGE\bfseries Bilag\par}
+\vspace{0.15cm}
+\rule{\textwidth}{0.6pt}
+\vspace{0.35cm}
+
+% =============================================================================
+% BILAG
+% =============================================================================
+\section{Fulde måletabeller}
+\label{app:tabeller}
+
+Tabellerne herunder viser de fulde målinger bag oversigtstabellerne i afsnit~\ref{sec:exp1}--\ref{sec:optimeret}.
+
+\begin{table}[H]
+    \centering
+    \footnotesize
+    \setlength{\tabcolsep}{4.5pt}
+    \caption{Eksperiment 1: Uden indeks (baseline) og med B$^+$-træ (punktopslag og interval på én dag) samt B$^+$-træernes opbygning ($K = 500.000$).}
+    \label{tab:exp1-full}
+    \begin{tabular}{@{}lrrrrl@{}}
+        \toprule
+        \textbf{Forespørgsel / Indeks} & \textbf{Rækker} & \textbf{Tid (ms)} & \textbf{Blokke} & \textbf{Faktor} & \textbf{Eksekveringsplan} \\
+        \midrule
+        Punktopslag (\texttt{tracking\_code}), uden indeks & $1$ & $43{,}449$ & $13.514$ & $1\times$ & \texttt{Seq Scan} \\
+        Punktopslag (\texttt{tracking\_code}), B$^+$-træ & $1$ & $0{,}015$ & $4$ & $2.897\times$ & \texttt{Index Scan} \\
+        1-dags interval (\texttt{started\_at}), uden indeks & $484$ & $39{,}625$ & $13.514$ & $1\times$ & \texttt{Seq Scan} \\
+        1-dags interval (\texttt{started\_at}), B$^+$-træ & $484$ & $0{,}335$ & $483$ & $118\times$ & \texttt{Bitmap Heap/Index Scan} \\
+        \bottomrule
+    \end{tabular}
+
+    \vspace{0.35cm}
+    \begin{tabular}{@{}lrrrrrrr@{}}
+        \toprule
+        \textbf{B$^+$-træ} & \textbf{Højde} & \textbf{Teori ($\le$)} & \textbf{Bladsider} & \textbf{Interne sider} & \textbf{Fyldning} & \textbf{Anslået $n$} & \textbf{Størrelse} \\
+        \midrule
+        \texttt{idx\_trips\_started\_at} & $3$ & $3$ & $1.367$ & $6$ & $89{,}98\,\%$ & $406$ & $10{,}73$~MB \\
+        \texttt{idx\_trips\_tracking\_btree} & $3$ & $4$ & $4.099$ & $45$ & $90{,}56\,\%$ & $135$ & $32{,}38$~MB \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[H]
+    \centering
+    \small
+    \caption{Eksperiment 2A: Virkningen af \texttt{CLUSTER} på indekset, tabellen sorteres efter (\texttt{started\_at}), og på et sekundært indeks (\texttt{price\_dkk}).}
+    \label{tab:exp2a-full}
+    \begin{tabular}{@{}lrrrrl@{}}
+        \toprule
+        \textbf{Forespørgsel / Tilstand} & \textbf{Korr.} & \textbf{Rækker} & \textbf{Tid (ms)} & \textbf{Blokke} & \textbf{Plan} \\
+        \midrule
+        \texttt{started\_at} ($1\,\%$), Før \texttt{CLUSTER} & $-0{,}00247$ & $4.762$ & $3{,}798$ & $4.018$ & \texttt{Bitmap Heap Scan} \\
+        \texttt{started\_at} ($1\,\%$), Efter \texttt{CLUSTER} & $1{,}00000$ & $4.762$ & $0{,}795$ & $145$ & \texttt{Index Scan} \\
+        \midrule
+        \texttt{price\_dkk} ($\approx 1\,\%$), Før \texttt{CLUSTER} & $0{,}00317$ & $5.326$ & $4{,}199$ & $4.459$ & \texttt{Bitmap Heap Scan} \\
+        \texttt{price\_dkk} ($\approx 1\,\%$), Efter \texttt{CLUSTER} & $-0{,}00050$ & $5.326$ & $4{,}030$ & $4.438$ & \texttt{Bitmap Heap Scan} \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[H]
+    \centering
+    \footnotesize
+    \setlength{\tabcolsep}{4pt}
+    \caption{Eksperiment 2B: Indlæsning af $100.000$ rækker med to B$^+$-træer. Indeksstatistik fra \texttt{pgstatindex} for \texttt{idx\_bulk\_track}.}
+    \label{tab:exp2b-full}
+    \begin{tabular}{@{}lrrrr@{}}
+        \toprule
+        \textbf{Metode} & \textbf{Samlet tid} & \textbf{Bladsider} & \textbf{Størrelse} & \textbf{Fyldning} \\
+        \midrule
+        1: Rækkevis \texttt{INSERT} (indekser findes) & $1{,}466$~s & $1.095$ & $8{,}66$~MB & $68{,}00\,\%$ \\
+        2: \texttt{COPY} (indekser findes) & $1{,}058$~s & $1.095$ & $8{,}66$~MB & $68{,}00\,\%$ \\
+        3: \texttt{COPY} $\rightarrow$ \texttt{CREATE INDEX} & $0{,}665$~s & $820$ & $6{,}49$~MB & $90{,}54\,\%$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[H]
+    \centering
+    \footnotesize
+    \setlength{\tabcolsep}{2.5pt}
+    \caption{Eksperiment 3: Opslag på flere kolonner, prefix-reglen, dækkende indeks (\texttt{INCLUDE}) og join på fremmednøgle.}
+    \label{tab:exp3-full}
+    \begin{tabular}{@{}llrrrl@{}}
+        \toprule
+        \textbf{Deltest} & \textbf{Indeksopsætning} & \textbf{Tid (ms)} & \textbf{Blokke} & \textbf{Str.} & \textbf{Plan} \\
+        \midrule
+        3A (\texttt{disputed} \& \texttt{cargo}) & Intet indeks & $44{,}367$ & $13.514$ & - & \texttt{Seq Scan} \\
+        3A ($2.381$ rækker) & \texttt{(status)} + \texttt{(bike\_type)} & $4{,}519$ & $2.242$ & $6{,}71$~MB & \texttt{BitmapAnd + Heap} \\
+        3A ($2.381$ rækker) & Sammensat \texttt{(status, bike\_type)} & $1{,}093$ & $2.174$ & $3{,}40$~MB & \texttt{Index Scan} \\
+        \midrule
+        3B (Godt prefix) & Enkelte \texttt{user\_id} + \texttt{started\_at} & $0{,}026$ & $14$ & - & \texttt{Bitmap Heap Scan} \\
+        3B (Dårligt prefix) & Enkelte (\texttt{idx\_trips\_started\_at}) & $0{,}241$ & $445$ & - & \texttt{Bitmap Heap Scan} \\
+        3B (Godt, $14$ rk.) & Sammensat \texttt{(user\_id, started\_at)} & $0{,}022$ & $10$ & $15{,}06$~MB & \texttt{Bitmap Heap Scan} \\
+        3B (Dårligt, $210$ rk.) & Sammensat \texttt{(user\_id, started\_at)} & $5{,}076$ & $1.169$ & $15{,}06$~MB & \texttt{Bitmap Heap Scan} \\
+        \midrule
+        3C (Projektion, $19$ rk.) & Almindeligt \texttt{(user\_id, started\_at)} & $0{,}023$ & $12$ & $15{,}06$~MB & \texttt{Bitmap Heap Scan} \\
+        3C (Projektion, $19$ rk.) & Dækkende \texttt{INCLUDE (price\_dkk)} & $0{,}014$ & $4$ & $19{,}36$~MB & \texttt{Index Only} \\
+        3C (Aggregering, $1$ rk.) & Almindeligt \texttt{(user\_id, started\_at)} & $0{,}035$ & $14$ & $15{,}06$~MB & \texttt{Bitmap Heap Scan} \\
+        3C (Aggregering, $1$ rk.) & Dækkende \texttt{INCLUDE (price\_dkk)} & $0{,}021$ & $4$ & $19{,}36$~MB & \texttt{Index Only} \\
+        \midrule
+        3D (join på e-mail) & Uden indeks på \texttt{trips(user\_id)} & $60{,}361$ & $13.518$ & - & \texttt{Hash Join + Seq} \\
+        3D (join på e-mail) & Med indeks (\texttt{user\_id} først) & $0{,}035$ & $18$ & - & \texttt{Nested Loop} \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[H]
+    \centering
+    \footnotesize
+    \setlength{\tabcolsep}{1.8pt}
+    \caption{Eksperiment 4: Skriveomkostning, \texttt{VACUUM}, indeksstørrelse og mængden af WAL ($200.000$ rækker fra start, median af $3$ kørsler).}
+    \label{tab:exp4-full}
+    \begin{tabular}{@{}lrrrrrrrr@{}}
+        \toprule
+        \textbf{Konfig.} & \textbf{Idx.\ (MB)} & \textbf{INS 20k} & \textbf{UPD 10k} & \textbf{DEL 10k} & \textbf{VACUUM} & \textbf{Sum+VAC} & \textbf{WAL (MB)} & \textbf{WAL+VAC} \\
+        \midrule
+        $0$ sek.\ (kun PK) & $4{,}30$ & $0{,}031$~s & $0{,}185$~s & $0{,}068$~s & $0{,}057$~s & $0{,}341$~s & $48{,}06$ & $50{,}37$ \\
+        $2$ sekundære & $23{,}31$ & $0{,}315$~s & $0{,}380$~s & $0{,}047$~s & $0{,}076$~s & $0{,}818$~s & $76{,}96$ & $80{,}13$ \\
+        $7$ sekundære & $36{,}01$ & $0{,}548$~s & $0{,}607$~s & $0{,}061$~s & $0{,}083$~s & $1{,}299$~s & $99{,}52$ & $103{,}36$ \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{table}[H]
+    \centering
+    \footnotesize
+    \setlength{\tabcolsep}{4pt}
+    \caption{Samlet sammenligning: de 4 læseforespørgsler på $500.000$ rækker (median af ti kørsler).}
+    \label{tab:final_workload-full}
+    \begin{tabular}{@{}lrrr@{}}
+        \toprule
+        \textbf{Måling} & \textbf{Kun primærnøgle (1)} & \textbf{Over-indeks.\ (8)} & \textbf{Endelig (4 + CLUSTER)} \\
+        \midrule
+        Indeksstørrelse i alt (MB) & $10{,}73$~MB & $90{,}82$~MB & $73{,}21$~MB ($-19{,}4\,\%$) \\
+        \midrule
+        \texttt{Q1}: Punktopslag (\texttt{tracking\_code}) & $42{,}575$~ms & $0{,}014$~ms & $0{,}020$~ms ($4$ blokke) \\
+        \texttt{Q2}: Brugerhistorik (\texttt{price\_dkk}) & $42{,}699$~ms & $0{,}022$~ms & $0{,}016$~ms (\texttt{Index Only}) \\
+        \texttt{Q3}: Join via \texttt{users.email} & $68{,}076$~ms & $0{,}034$~ms & $0{,}046$~ms ($32$ blokke) \\
+        \texttt{Q4}: 10-dages interval (\texttt{started\_at}) & $45{,}397$~ms & $2{,}959$~ms & $0{,}993$~ms ($145$ blokke, \texttt{CLUSTER}) \\
+        \midrule
+        Læsning ($1$ runde, $4$ forespørgsler) & $198{,}747$~ms & $3{,}029$~ms & $1{,}075$~ms \\
+        Læsning i alt ($40$ forespørgsler) & $2.048{,}91$~ms & $29{,}24$~ms & $10{,}42$~ms \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+
+\section{Måleopsætning}
+\label{app:metode}
+
+Alle målinger er kørt i PostgreSQL 17.12 (Docker-image \texttt{postgres:17}) med \texttt{shared\_buffers} = 128~MB, \texttt{work\_mem} = 16~MB og \texttt{effective\_\allowbreak cache\_\allowbreak size} = 512~MB. Parallelle forespørgsler er slået fra (\texttt{max\_parallel\_workers\_per\_gather = 0}), så bloktal kan sammenlignes direkte mellem kørsler.
+
+Før hvert eksperiment fjernes sekundære indekser, og statistikkerne opdateres med \texttt{VACUUM ANALYZE}. Hver læseforespørgsel køres én gang til opvarmning (to gange i slutevalueringen) og fem gange med \texttt{EXPLAIN (ANALYZE, BUFFERS)} (ti gange i slutevalueringen), hvor medianen af tid og berørte 8~KB-blokke aflæses. Berørte blokke tæller både buffer-hits i hukommelsen og disklæsninger, så tallet viser det samlede sidearbejde frem for kun fysisk disk-I/O.
+
+Skrivemålingerne i eksperiment 4 køres tre gange pr.\ opsætning, og tabellerne angiver medianen af hver delmåling. Før hver kørsel bygges tabel og indekser op forfra, der køres et kontrolpunkt, og loggen tvinges ikke synkront på disk ved hver commit, så tiden viser arbejdet i tabel og indekser samt mængden af WAL. Slutevalueringen er målt i en senere kørsel end eksperiment 1--4 på en genindlæst kopi af de samme data, så enkelte tider afviger lidt fra de tilsvarende opslag i eksperimenterne. Målingerne er kørt med \texttt{scripts/run\_experiments.py}, mens \texttt{scripts/setup\_db.py} og \texttt{scripts/generate\_charts.py} opretter data og tegner figurerne. Alle tal i rapporten kommer fra Python-scriptet. Scriptet måler også en skriveopgave i slutevalueringen. Den er udeladt af rapporten, fordi tiderne svingede for meget mellem kørslerne (982--3.817~ms for den over-indekserede tabel), og skriveomkostningen er i stedet målt under kontrollerede forhold i eksperiment 4.
+
+\section{Hardware og testmiljø}
+\label{app:hardware}
+
+Eksperimenterne og slutevalueringen er kørt lokalt på en bærbar pc med PostgreSQL 17.12 i Docker (tabel~\ref{tab:hardware}). Da \texttt{trips}-tabellen (ca.\ 106~MB) og dens indekser kan ligge i hukommelsen, og lagringen ligger på NVMe-SSD frem for mekanisk harddisk, er tilfældige blokopslag langt hurtigere end i regneeksempler baseret på magnetiske diske. Rapporten angiver derfor både svartid i millisekunder og berørte 8~KB-blokke, som er uafhængigt af hardwaren.
+
+\begin{table}[H]
+    \centering
+    \small
+    \caption{Hardware- og softwarespecifikationer for testmiljøet.}
+    \label{tab:hardware}
+    \begin{tabular}{@{}ll@{}}
+        \toprule
+        \textbf{Komponent} & \textbf{Specifikation} \\
+        \midrule
+        Processor & AMD Ryzen 5 5625U with Radeon Graphics, 6 kerner / 12 tråde \\
+        Hukommelse & 16~GB DDR4, 3200~MHz ($2 \times 8$~GB, ca.\ 7,2~GiB til Docker/Linux-VM) \\
+        Lager & Micron MTFDKCD256TFK, 238~GB NVMe SSD \\
+        Værtsoperativsystem & Microsoft Windows 11 Home, 64-bit \\
+        Databasesystem & PostgreSQL 17.12 (Docker \texttt{postgres:17}, Debian Linux x86\_64) \\
+        Test- og grafscripts & Python 3.14.3 (\texttt{psycopg} 3.2.13, \texttt{matplotlib} 3.11.2) \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\section{Udvalgte eksekveringsplaner}
+\label{app:planer}
+
+Uddragene herunder stammer fra enkeltkørsler på den endelige database med varm cache, så tiderne afviger lidt fra medianerne i tabellerne.
+
+\begin{lstlisting}[style=explainstyle,caption={Direkte \texttt{EXPLAIN (ANALYZE, BUFFERS)}-uddrag for Eksperiment 3C (\texttt{Index Only Scan} uden opslag i tabellen).}]
+Index Only Scan using idx_trips_user_started_cov on trips  (cost=0.42..4.56 rows=7 width=18) (actual time=0.015..0.017 rows=19 loops=1)
+  Index Cond: ((user_id = 12345) AND (started_at >= '2025-01-01 00:00:00'::timestamp without time zone))
+  Heap Fetches: 0
+  Buffers: shared hit=4
+Planning Time: 0.072 ms
+Execution Time: 0.028 ms
+\end{lstlisting}
+
+\begin{lstlisting}[style=explainstyle,caption={Direkte \texttt{EXPLAIN (ANALYZE, BUFFERS)}-uddrag for Eksperiment 2A (\texttt{Index Scan} på \texttt{started\_at} efter \texttt{CLUSTER}).}]
+Index Scan using idx_trips_started_at on trips  (cost=0.42..298.94 rows=5076 width=18) (actual time=0.012..0.601 rows=4762 loops=1)
+  Index Cond: ((started_at >= '2025-06-01 00:00:00'::timestamp without time zone) AND (started_at < '2025-06-11 00:00:00'::timestamp without time zone))
+  Buffers: shared hit=145
+Planning Time: 0.031 ms
+Execution Time: 0.745 ms
+\end{lstlisting}
+
+\end{document}
